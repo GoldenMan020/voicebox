@@ -22,6 +22,7 @@ import uuid
 import asyncio
 import signal
 import os
+import urllib.parse
 
 from . import database, models, profiles, history, tts, transcribe, config, export_import, channels, stories, __version__
 from .database import get_db, Generation as DBGeneration, VoiceProfile as DBVoiceProfile
@@ -29,6 +30,22 @@ from .utils.progress import get_progress_manager
 from .utils.tasks import get_task_manager
 from .utils.cache import clear_voice_prompt_cache
 from .platform_detect import get_backend_type
+
+def _make_content_disposition(display_text: str, max_chars: int, fallback: str) -> str:
+    """Return a Content-Disposition header value with RFC 5987 UTF-8 filename.
+
+    Produces both a safe ASCII ``filename=`` fallback (for older clients) and a
+    percent-encoded ``filename*=UTF-8''…`` parameter (for RFC 5987-compliant
+    clients), so non-Latin characters such as Cyrillic are preserved correctly.
+    """
+    truncated = display_text.strip()[:max_chars]
+    ascii_safe = "".join(c for c in truncated if c.isalnum() or c in (' ', '-', '_')).strip()
+    if not ascii_safe:
+        ascii_safe = fallback
+    ascii_filename = f"{ascii_safe}.wav"
+    utf8_filename = urllib.parse.quote(f"{truncated}.wav", safe='')
+    return f'attachment; filename="{ascii_filename}"; filename*=UTF-8\'\'{utf8_filename}'
+
 
 app = FastAPI(
     title="voicebox API",
@@ -542,12 +559,6 @@ async def generate_speech(
         if not profile:
             raise HTTPException(status_code=404, detail="Profile not found")
         
-        # Create voice prompt from profile
-        voice_prompt = await profiles.create_voice_prompt_for_profile(
-            data.profile_id,
-            db,
-        )
-        
         # Generate audio
         tts_model = tts.get_tts_model()
         # Load the requested model size if different from current (async to not block)
@@ -583,6 +594,13 @@ async def generate_speech(
                 )
 
         await tts_model.load_model_async(model_size)
+
+        # Create voice prompt from profile
+        voice_prompt = await profiles.create_voice_prompt_for_profile(
+            data.profile_id,
+            db,
+        )
+        
         audio, sample_rate = await tts_model.generate(
             data.text,
             voice_prompt,
@@ -777,16 +795,11 @@ async def export_generation_audio(
         raise HTTPException(status_code=404, detail="Audio file not found")
     
     # Create safe filename from text
-    safe_text = "".join(c for c in generation.text[:30] if c.isalnum() or c in (' ', '-', '_')).strip()
-    if not safe_text:
-        safe_text = "generation"
-    filename = f"{safe_text}.wav"
-    
     return FileResponse(
         audio_path,
         media_type="audio/wav",
         headers={
-            "Content-Disposition": f'attachment; filename="{filename}"'
+            "Content-Disposition": _make_content_disposition(generation.text, 30, "generation")
         }
     )
 
@@ -1043,18 +1056,12 @@ async def export_story_audio(
         if not audio_bytes:
             raise HTTPException(status_code=400, detail="Story has no audio items")
         
-        # Create safe filename
-        safe_name = "".join(c for c in story.name if c.isalnum() or c in (' ', '-', '_')).strip()
-        if not safe_name:
-            safe_name = "story"
-        filename = f"{safe_name}.wav"
-        
-        # Return as streaming response
+        # Create safe filename and return as streaming response
         return StreamingResponse(
             io.BytesIO(audio_bytes),
             media_type="audio/wav",
             headers={
-                "Content-Disposition": f'attachment; filename="{filename}"'
+                "Content-Disposition": _make_content_disposition(story.name, len(story.name), "story")
             }
         )
     except HTTPException:
